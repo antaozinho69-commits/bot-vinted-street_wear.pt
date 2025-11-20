@@ -1,0 +1,188 @@
+import fs from "fs";
+import express from "express";
+import axios from "axios";
+import cheerio from "cheerio";
+import cron from "node-cron";
+
+// ==============================
+// CONFIGURAÇÃO
+// ==============================
+const DISCORD_WEBHOOK_URL = process.env.DISCORD_WEBHOOK_URL;
+const VINTED_URL =
+  "https://www.vinted.pt/catalog?search_text=&catalog[]=2050&price_to=20.0&currency=EUR&size_ids[]=207&size_ids[]=1636&size_ids[]=1637&size_ids[]=1635&size_ids[]=1634&size_ids[]=208&status_ids[]=2&status_ids[]=1&status_ids[]=6&status_ids[]=3&brand_ids[]=53&brand_ids[]=88&brand_ids[]=304&brand_ids[]=362&brand_ids[]=2319&brand_ids[]=73306&brand_ids[]=441&brand_ids[]=3036449&brand_ids[]=139960&brand_ids[]=14969&brand_ids[]=90804&brand_ids[]=170880&brand_ids[]=255&order=newest_first";
+
+const HISTORICO_FILE = "/data/historico_itens.json"; // Persistência no Render
+
+axios.defaults.timeout = 4000;
+
+let refreshInterval = 1000;
+let ultimoTempoResposta = 0;
+let logsErro = [];
+let ultimoAlertaFalha = 0;
+let totalNovosItens = 0;
+let vistos = new Set();
+let historicoItens = [];
+
+// ==============================
+// CARREGAR HISTÓRICO
+// ==============================
+if (fs.existsSync(HISTORICO_FILE)) {
+  try {
+    historicoItens = JSON.parse(fs.readFileSync(HISTORICO_FILE));
+    historicoItens.forEach(item => vistos.add(item.link));
+    totalNovosItens = historicoItens.length;
+  } catch (err) {
+    console.log("Erro ao carregar histórico:", err.message);
+  }
+}
+
+// ==============================
+// FUNÇÃO ENVIAR ALERTA DISCORD
+// ==============================
+async function enviarDiscord(msg, imagens = []) {
+  try {
+    if (imagens.length > 0) {
+      const embeds = imagens.map(url => ({ image: { url } }));
+      await axios.post(DISCORD_WEBHOOK_URL, { content: msg, embeds });
+    } else {
+      await axios.post(DISCORD_WEBHOOK_URL, { content: msg });
+    }
+  } catch (err) {
+    logsErro.push(`[${new Date().toISOString()}] Erro Discord: ${err.message}`);
+  }
+}
+
+// ==============================
+// SCRAPER VINTED COM MÚLTIPLAS FOTOS
+// ==============================
+const userAgents = [
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+  "Mozilla/5.0 (X11; Linux x86_64)",
+];
+
+async function buscarItensVinted(retries = 3, delay = 1000) {
+  try {
+    const start = Date.now();
+    const res = await axios.get(VINTED_URL, {
+      headers: { "User-Agent": userAgents[Math.floor(Math.random() * userAgents.length)] },
+    });
+    ultimoTempoResposta = Date.now() - start;
+
+    const $ = cheerio.load(res.data);
+    const itens = [];
+
+    $("div.catalog__items div.catalog__item").each((_, el) => {
+      const titulo = $(el).find("h3").text().trim();
+      const preco = $(el).find(".price").text().trim();
+      const linkRelativo = $(el).find("a").attr("href");
+      const link = linkRelativo ? "https://www.vinted.pt" + linkRelativo : null;
+
+      const imagens = [];
+      $(el).find("img").each((_, img) => {
+        const src = $(img).attr("src") || $(img).attr("data-src");
+        if (src && !imagens.includes(src)) imagens.push(src);
+      });
+
+      if (titulo && preco && link && imagens.length > 0) {
+        itens.push({ titulo, preco, link, imagens });
+      }
+    });
+
+    return itens;
+  } catch (err) {
+    logsErro.push(`[${new Date().toISOString()}] Erro Vinted: ${err.message}`);
+    if (retries > 0) {
+      await new Promise(res => setTimeout(res, delay));
+      return buscarItensVinted(retries - 1, delay * 1.5);
+    } else {
+      const agora = Date.now();
+      if (agora - ultimoAlertaFalha > 60000) {
+        ultimoAlertaFalha = agora;
+        await enviarDiscord(`⚠️ [ALERTA] Falha persistente ao acessar Vinted: ${err.message}`);
+      }
+      ultimoTempoResposta = 0;
+      return [];
+    }
+  }
+}
+
+// ==============================
+// DETECTAR NOVOS ITENS E SALVAR HISTÓRICO
+// ==============================
+function detectarNovos(itens) {
+  const novos = [];
+  for (const item of itens) {
+    if (!vistos.has(item.link)) {
+      vistos.add(item.link);
+      novos.push(item);
+      historicoItens.push(item);
+      totalNovosItens++;
+    }
+  }
+  try {
+    fs.writeFileSync(HISTORICO_FILE, JSON.stringify(historicoItens, null, 2));
+  } catch (err) {
+    logsErro.push(`[${new Date().toISOString()}] Erro ao salvar histórico: ${err.message}`);
+  }
+  return novos;
+}
+
+// ==============================
+// TAREFA PRINCIPAL COM REFRESH AUTOMÁTICO
+// ==============================
+let running = false;
+
+cron.schedule("* * * * * *", async () => {
+  if (running) return;
+  running = true;
+
+  try {
+    const itens = await buscarItensVinted();
+    const novos = detectarNovos(itens);
+
+    for (const item of novos) {
+      await enviarDiscord(
+        `🆕 Novo item na Vinted!\n**${item.titulo}**\n💶 ${item.preco}\n🔗 ${item.link}`,
+        item.imagens.slice(0, 3) // limite 3 imagens
+      );
+      await new Promise(res => setTimeout(res, 200));
+    }
+
+    // Ajuste automático do refresh
+    if (ultimoTempoResposta > 1500) {
+      refreshInterval = Math.min(refreshInterval + 500, 3000);
+    } else if (refreshInterval > 1000) {
+      refreshInterval = Math.max(refreshInterval - 200, 1000);
+    }
+
+  } catch (err) {
+    logsErro.push(`[${new Date().toISOString()}] Erro inesperado: ${err.message}`);
+    const agora = Date.now();
+    if (agora - ultimoAlertaFalha > 60000) {
+      ultimoAlertaFalha = agora;
+      await enviarDiscord(`⚠️ [ALERTA] Erro inesperado no bot: ${err.message}`);
+    }
+  } finally {
+    running = false;
+  }
+});
+
+// ==============================
+// DASHBOARD LOCAL
+// ==============================
+const app = express();
+
+app.get("/", (_, res) => {
+  res.send(`
+    <h2>Bot Vinted - Dashboard Local</h2>
+    <p><strong>Total itens históricos:</strong> ${historicoItens.length}</p>
+    <p><strong>Total novos itens nesta sessão:</strong> ${totalNovosItens}</p>
+    <p><strong>Refresh atual:</strong> ${refreshInterval} ms</p>
+    <p><strong>Último tempo de resposta da Vinted:</strong> ${ultimoTempoResposta} ms</p>
+    <h3>Últimos erros:</h3>
+    <pre>${logsErro.slice(-10).join("\n") || "Nenhum erro recente."}</pre>
+  `);
+});
+
+app.listen(3000, () => console.log("Dashboard Local ativo na porta 3000"));
